@@ -190,6 +190,24 @@ class Cliente:
         return resultado
 
 
+def _actualizar_env(valores):
+    env_file = AQUI / ".env"
+    lineas = env_file.read_text().splitlines() if env_file.exists() else []
+    pendientes = dict(valores)
+    salida = []
+    for linea in lineas:
+        if "=" in linea and not linea.lstrip().startswith("#"):
+            clave = linea.split("=", 1)[0].strip()
+            if clave in pendientes:
+                salida.append(f"{clave}={pendientes.pop(clave)}")
+                continue
+        salida.append(linea)
+    salida.extend(f"{k}={v}" for k, v in pendientes.items())
+    env_file.write_text("\n".join(salida) + "\n")
+    os.chmod(env_file, 0o600)
+    return env_file
+
+
 def _sync_cookie():
     """Trae las cookies frescas de la pestana de Bumeran abierta en el navegador (CLI `browse`) y actualiza .env."""
     import subprocess
@@ -208,16 +226,13 @@ def _sync_cookie():
         ["browse", "eval", str(tab), "localStorage.getItem('sessionJwt') || ''"],
         capture_output=True, text=True, check=True,
     ).stdout.strip().strip('"')
-    lineas = [f"BUMERAN_TOKEN_AUTH={token}"]
+    cambios = {"BUMERAN_TOKEN_AUTH": token}
     expira = cookies.get("token_expiration_auth_milis_v3")
     if expira and expira.isdigit():
-        lineas.append(f"BUMERAN_TOKEN_EXPIRES_AT={expira}")
+        cambios["BUMERAN_TOKEN_EXPIRES_AT"] = expira
     if jwt:
-        lineas.append(f"BUMERAN_SESSION_JWT={jwt}")
-    env_file = AQUI / ".env"
-    env_file.write_text("\n".join(lineas) + "\n")
-    os.chmod(env_file, 0o600)
-    return env_file
+        cambios["BUMERAN_SESSION_JWT"] = jwt
+    return _actualizar_env(cambios)
 
 
 def _emitir(data, output=None):
