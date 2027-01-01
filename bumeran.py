@@ -205,7 +205,7 @@ def main(argv=None):
 
     p = sub.add_parser("postulantes", help="Listar (y opcionalmente completar) los postulantes de un aviso")
     p.add_argument("aviso_id")
-    p.add_argument("--full", action="store_true", help="Incluir detalle de postulacion y CV completo de cada postulante")
+    p.add_argument("--full", action="store_true", help="Incluir detalle de postulacion y CV completo de cada postulante (sin el recorte del exportable a Excel)")
     p.add_argument("--page-size", type=int, default=50)
     p.add_argument("--sort", default="RELEVANTES")
     p.add_argument("--tipo", default="POSTULACION")

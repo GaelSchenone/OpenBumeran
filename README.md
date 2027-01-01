@@ -47,11 +47,14 @@ uv run bumeran.py cv <idAviso> <idPostulacion> <idCv>
 
 - `avisos`: lista los avisos de la empresa (id, título, estado, postulaciones, etc.).
 - `postulantes <idAviso>`: junta todas las páginas de postulaciones y devuelve
-  el JSON tal cual lo entrega el portal.
-- `--full`: además de la lista, agrega `detalle` de cada postulación y `cv`
+  el JSON tal cual lo entrega el portal (el `curriculum` de la lista es un
+  resumen y puede venir recortado).
+- `--full`: además de la lista, agrega `detalle` de cada postulación y el `cv`
   completo de cada postulante (el `tipoAviso` que piden esos endpoints se toma
-  del detalle del aviso). Si falla alguno, ese ítem trae `detalle_error`
-  o `cv_error` y sigue con el resto.
+  del detalle del aviso). Con `--full` el CV **no viene limitado como el
+  exportable a Excel del portal**: trae todas las experiencias, estudios,
+  conocimientos, idiomas, referencias y datos personales. Si falla alguno, ese
+  ítem trae `detalle_error` o `cv_error` y sigue con el resto.
 - `-o archivo.json`: guarda la salida en un archivo en vez de imprimirla.
 - `--page-size`, `--sort` (`RELEVANTES`, `RECIENTES`, `CV_MATCH_V2`),
   `--tipo` (`POSTULACION` por defecto) y `--tipo-aviso`.
