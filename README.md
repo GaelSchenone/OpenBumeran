@@ -27,13 +27,26 @@ Opcionalmente podés agregar `BUMERAN_SESSION_JWT` (valor de `sessionJwt` en
 `localStorage`). Para otros países, `BUMERAN_BASE_URL` y `BUMERAN_SITE_ID`
 (por defecto `https://www.bumeran.com.ar` y `BMAR`).
 
-La cookie vence aproximadamente a las 3 horas. Si tenés la pestaña de Bumeran
-abierta en el navegador y la CLI [`browse`](https://github.com/steipete/browse)
-instalada, podés refrescar `.env` automáticamente:
+> **Importante: la cookie vence (~3 horas).** El cliente no la renueva solo.
+> Cuando expira, la API responde HTTP 401/403 y hay que actualizar
+> `BUMERAN_TOKEN_AUTH` antes de volver a correrlo.
 
-```bash
-uv run bumeran.py sync-cookie
-```
+Para renovarla:
+
+1. Tené abierta y logueada una pestaña de Bumeran empresas en el navegador
+   (`https://www.bumeran.com.ar/empresas/...`).
+2. Con la CLI [`browse`](https://github.com/steipete/browse) instalada, corré:
+
+   ```bash
+   uv run bumeran.py sync-cookie
+   ```
+
+   Lee la cookie `token_auth_v3` del navegador y reescribe `.env`.
+3. Sin `browse`, copiá a mano el nuevo valor de `token_auth_v3` desde DevTools
+   (Application → Cookies → `www.bumeran.com.ar`) a `.env`.
+
+Si una corrida falla con HTTP 401/403, lo primero a revisar es si la cookie
+venció: renovala con `sync-cookie` y volvé a intentar.
 
 ## Uso
 

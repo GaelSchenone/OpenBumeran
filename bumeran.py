@@ -63,6 +63,11 @@ class Cliente:
         headers = {**self.headers, **kwargs.pop("headers", {})}
         url = self.base_url + path
         r = self.http.request(metodo, url, headers=headers, timeout=60, **kwargs)
+        if r.status_code in (401, 403):
+            raise BumeranError(
+                f"{metodo} {path} -> HTTP {r.status_code}: cookie vencida o invalida. "
+                "Renovala con `uv run bumeran.py sync-cookie` o actualiza BUMERAN_TOKEN_AUTH en .env."
+            )
         if r.status_code >= 400:
             raise BumeranError(f"{metodo} {path} -> HTTP {r.status_code}: {r.text[:300]}")
         if not r.content:
