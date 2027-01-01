@@ -1,6 +1,6 @@
 [project]
 name = "openbumeran"
 version = "0.1.0"
-description = "Cliente para consultar avisos y postulantes desde el portal de empresas de Bumeran"
+description = "Ingeniería inversa de la API del portal de empresas de Bumeran + cliente en Python"
 requires-python = ">=3.10"
 dependencies = ["curl_cffi>=0.7"]

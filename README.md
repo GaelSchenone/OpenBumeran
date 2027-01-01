@@ -1,7 +1,8 @@
 # OpenBumeran
 
-Cliente en Python para obtener desde el portal de empresas de Bumeran tus avisos
-publicados y la lista completa de postulantes de cada aviso, con su detalle y CV.
+Ingeniería inversa de la API del portal de empresas de Bumeran, con un cliente
+en Python para obtener tus avisos publicados y la lista completa de postulantes
+de cada aviso, con su detalle y CV.
 
 Proyecto personal no oficial, sin relación con Bumeran. Pensado para usarse con
 tu propia cuenta de empresa y tus propios avisos.
