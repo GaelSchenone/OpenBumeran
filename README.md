@@ -27,11 +27,14 @@ Opcionalmente podés agregar `BUMERAN_SESSION_JWT` (valor de `sessionJwt` en
 `localStorage`). Para otros países, `BUMERAN_BASE_URL` y `BUMERAN_SITE_ID`
 (por defecto `https://www.bumeran.com.ar` y `BMAR`).
 
-> **Importante: la cookie vence (~3 horas).** El cliente no la renueva solo.
-> Cuando expira, la API responde HTTP 401/403 y hay que actualizar
-> `BUMERAN_TOKEN_AUTH` antes de volver a correrlo.
+> **Importante: el token de sesión vence a las 3 horas.** Al iniciar sesión,
+> Bumeran emite `token_auth_v3` (la cookie en sí dura 31 días) y
+> `token_expiration_auth_milis_v3` con el vencimiento: hora de login + 3 h. La
+> API solo acepta `token_auth_v3` hasta ese momento; después responde HTTP 500
+> `Internal Server Error` (no 401), aunque la cookie siga guardada en el
+> navegador. El cliente no renueva el token solo.
 
-Para renovarla:
+Para renovarlo:
 
 1. Tené abierta y logueada una pestaña de Bumeran empresas en el navegador
    (`https://www.bumeran.com.ar/empresas/...`).
@@ -41,12 +44,18 @@ Para renovarla:
    uv run bumeran.py sync-cookie
    ```
 
-   Lee la cookie `token_auth_v3` del navegador y reescribe `.env`.
-3. Sin `browse`, copiá a mano el nuevo valor de `token_auth_v3` desde DevTools
-   (Application → Cookies → `www.bumeran.com.ar`) a `.env`.
+   Lee `token_auth_v3` y su vencimiento (`token_expiration_auth_milis_v3`) del
+   navegador y reescribe `.env` (`BUMERAN_TOKEN_AUTH` y
+   `BUMERAN_TOKEN_EXPIRES_AT`).
+3. Sin `browse`, copiá a mano `token_auth_v3` desde DevTools
+   (Application → Cookies → `www.bumeran.com.ar`) a `.env`; opcionalmente
+   copiá también `token_expiration_auth_milis_v3` a
+   `BUMERAN_TOKEN_EXPIRES_AT`.
 
-Si una corrida falla con HTTP 401/403, lo primero a revisar es si la cookie
-venció: renovala con `sync-cookie` y volvé a intentar.
+Si `BUMERAN_TOKEN_EXPIRES_AT` está en `.env` y ya pasó, el cliente ni siquiera
+llama a la API: avisa que el token venció e indica cómo renovarlo. Si la API
+responde HTTP 401/403/500 `Internal Server Error`, lo primero a revisar es el
+vencimiento o validez del token.
 
 ## Uso
 

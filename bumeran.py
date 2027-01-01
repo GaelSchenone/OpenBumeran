@@ -5,15 +5,20 @@ Saca la lista completa de postulantes de un aviso y, opcionalmente, el detalle
 de cada postulacion y el CV completo.
 
 Autenticacion: cookie `token_auth_v3` de una sesion iniciada en
-https://www.bumeran.com.ar/empresas/ingreso (expira ~3 h; se puede refrescar
-con `bumeran.py sync-cookie` desde el navegador logueado).
+https://www.bumeran.com.ar/empresas/ingreso. El servidor emite ademas
+`token_expiration_auth_milis_v3` con el vencimiento (login + 3 h); pasado ese
+momento la API responde HTTP 500 ("Internal Server Error") aunque la cookie
+siga presente. Se puede refrescar con `bumeran.py sync-cookie` desde el
+navegador logueado.
 """
 
 import argparse
 import json
 import os
 import sys
+import time
 import urllib.parse
+from datetime import datetime, timezone
 from pathlib import Path
 
 from curl_cffi import requests
@@ -37,6 +42,17 @@ class BumeranError(Exception):
     pass
 
 
+def token_vencido(expira_ms, ahora_ms=None):
+    if not expira_ms:
+        return False
+    ahora = int(time.time() * 1000) if ahora_ms is None else ahora_ms
+    return ahora >= int(expira_ms)
+
+
+def _fecha_utc(ms):
+    return datetime.fromtimestamp(int(ms) / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
 class Cliente:
     def __init__(self, token_auth=None, base_url=None, site_id=None):
         _cargar_env()
@@ -58,15 +74,24 @@ class Cliente:
         jwt = os.environ.get("BUMERAN_SESSION_JWT")
         if jwt:
             self.headers["x-session-jwt"] = jwt
+        expira = os.environ.get("BUMERAN_TOKEN_EXPIRES_AT")
+        self.token_expires_at = int(expira) if expira else None
 
     def _req(self, metodo, path, **kwargs):
+        if token_vencido(self.token_expires_at):
+            raise BumeranError(
+                f"El token de sesion vencio el {_fecha_utc(self.token_expires_at)}. "
+                "Renovalo con `uv run bumeran.py sync-cookie` o actualiza BUMERAN_TOKEN_AUTH "
+                "y BUMERAN_TOKEN_EXPIRES_AT en .env."
+            )
         headers = {**self.headers, **kwargs.pop("headers", {})}
         url = self.base_url + path
         r = self.http.request(metodo, url, headers=headers, timeout=60, **kwargs)
-        if r.status_code in (401, 403):
+        if r.status_code in (401, 403) or (r.status_code == 500 and "Internal Server Error" in r.text):
             raise BumeranError(
-                f"{metodo} {path} -> HTTP {r.status_code}: cookie vencida o invalida. "
-                "Renovala con `uv run bumeran.py sync-cookie` o actualiza BUMERAN_TOKEN_AUTH en .env."
+                f"{metodo} {path} -> HTTP {r.status_code}: token de sesion vencido o invalido "
+                "(la API devuelve 500 en vez de 401 cuando el token no sirve). "
+                "Renovalo con `uv run bumeran.py sync-cookie` o actualiza BUMERAN_TOKEN_AUTH en .env."
             )
         if r.status_code >= 400:
             raise BumeranError(f"{metodo} {path} -> HTTP {r.status_code}: {r.text[:300]}")
@@ -184,6 +209,9 @@ def _sync_cookie():
         capture_output=True, text=True, check=True,
     ).stdout.strip().strip('"')
     lineas = [f"BUMERAN_TOKEN_AUTH={token}"]
+    expira = cookies.get("token_expiration_auth_milis_v3")
+    if expira and expira.isdigit():
+        lineas.append(f"BUMERAN_TOKEN_EXPIRES_AT={expira}")
     if jwt:
         lineas.append(f"BUMERAN_SESSION_JWT={jwt}")
     env_file = AQUI / ".env"

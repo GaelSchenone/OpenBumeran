@@ -1,6 +1,6 @@
 import unittest
 
-from bumeran import Cliente
+from bumeran import Cliente, token_vencido
 
 
 class FakeCliente(Cliente):
@@ -39,6 +39,18 @@ class TestPaginacion(unittest.TestCase):
         ])
         docs = cliente.postulantes("123")
         self.assertEqual([d["id"] for d in docs], [1, 2])
+
+
+class TestExpiracion(unittest.TestCase):
+    def test_sin_expiracion_no_vence(self):
+        self.assertFalse(token_vencido(None, ahora_ms=1000))
+
+    def test_antes_del_vencimiento_sigue_vigente(self):
+        self.assertFalse(token_vencido(2000, ahora_ms=1999))
+
+    def test_en_el_vencimiento_o_despues_vence(self):
+        self.assertTrue(token_vencido(2000, ahora_ms=2000))
+        self.assertTrue(token_vencido(2000, ahora_ms=2001))
 
 
 if __name__ == "__main__":
