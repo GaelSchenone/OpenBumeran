@@ -49,7 +49,8 @@ uv run bumeran.py cv <idAviso> <idPostulacion> <idCv>
 - `postulantes <idAviso>`: junta todas las páginas de postulaciones y devuelve
   el JSON tal cual lo entrega el portal.
 - `--full`: además de la lista, agrega `detalle` de cada postulación y `cv`
-  completo de cada postulante. Si falla alguno, ese ítem trae `detalle_error`
+  completo de cada postulante (el `tipoAviso` que piden esos endpoints se toma
+  del detalle del aviso). Si falla alguno, ese ítem trae `detalle_error`
   o `cv_error` y sigue con el resto.
 - `-o archivo.json`: guarda la salida en un archivo en vez de imprimirla.
 - `--page-size`, `--sort` (`RELEVANTES`, `RECIENTES`, `CV_MATCH_V2`),

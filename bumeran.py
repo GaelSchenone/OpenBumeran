@@ -134,6 +134,11 @@ class Cliente:
 
     def postulantes_completos(self, aviso_id, page_size=50, sort="RELEVANTES", tipo="POSTULACION", tipo_aviso=None):
         """Postulantes + detalle de cada postulacion + CV completo."""
+        if tipo_aviso is None:
+            try:
+                tipo_aviso = (self.aviso(aviso_id) or {}).get("tipoDeAviso")
+            except BumeranError:
+                tipo_aviso = None
         resultado = []
         for doc in self.postulantes(aviso_id, page_size, sort, tipo):
             post = doc.get("postulacion") or {}
