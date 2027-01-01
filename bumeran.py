@@ -42,6 +42,10 @@ class BumeranError(Exception):
     pass
 
 
+class TokenError(BumeranError):
+    """Token de sesion vencido o invalido (requiere renovar la sesion)."""
+
+
 def token_vencido(expira_ms, ahora_ms=None):
     if not expira_ms:
         return False
@@ -54,7 +58,7 @@ def _fecha_utc(ms):
 
 
 class Cliente:
-    def __init__(self, token_auth=None, base_url=None, site_id=None):
+    def __init__(self, token_auth=None, base_url=None, site_id=None, token_expires_at=None, session_jwt=None):
         _cargar_env()
         token = token_auth or os.environ.get("BUMERAN_TOKEN_AUTH")
         if not token:
@@ -71,27 +75,29 @@ class Cliente:
             "x-site-id": self.site_id,
             "referer": self.base_url + "/empresas/avisos/listado",
         }
-        jwt = os.environ.get("BUMERAN_SESSION_JWT")
+        jwt = session_jwt if session_jwt is not None else os.environ.get("BUMERAN_SESSION_JWT")
         if jwt:
             self.headers["x-session-jwt"] = jwt
-        expira = os.environ.get("BUMERAN_TOKEN_EXPIRES_AT")
-        self.token_expires_at = int(expira) if expira else None
+        if token_expires_at is not None:
+            self.token_expires_at = int(token_expires_at) if token_expires_at else None
+        else:
+            expira = os.environ.get("BUMERAN_TOKEN_EXPIRES_AT")
+            self.token_expires_at = int(expira) if expira else None
 
     def _req(self, metodo, path, **kwargs):
         if token_vencido(self.token_expires_at):
-            raise BumeranError(
+            raise TokenError(
                 f"El token de sesion vencio el {_fecha_utc(self.token_expires_at)}. "
-                "Renovalo con `uv run bumeran.py sync-cookie` o actualiza BUMERAN_TOKEN_AUTH "
-                "y BUMERAN_TOKEN_EXPIRES_AT en .env."
+                "Renovalo con `uv run bumeran.py sync-cookie` o `uv run bumeran.py login`."
             )
         headers = {**self.headers, **kwargs.pop("headers", {})}
         url = self.base_url + path
         r = self.http.request(metodo, url, headers=headers, timeout=60, **kwargs)
         if r.status_code in (401, 403) or (r.status_code == 500 and "Internal Server Error" in r.text):
-            raise BumeranError(
+            raise TokenError(
                 f"{metodo} {path} -> HTTP {r.status_code}: token de sesion vencido o invalido "
                 "(la API devuelve 500 en vez de 401 cuando el token no sirve). "
-                "Renovalo con `uv run bumeran.py sync-cookie` o actualiza BUMERAN_TOKEN_AUTH en .env."
+                "Renovalo con `uv run bumeran.py sync-cookie` o `uv run bumeran.py login`."
             )
         if r.status_code >= 400:
             raise BumeranError(f"{metodo} {path} -> HTTP {r.status_code}: {r.text[:300]}")
@@ -179,11 +185,15 @@ class Cliente:
             if id_postulacion:
                 try:
                     item["detalle"] = self.postulacion(id_postulacion, id_cv, tipo_aviso)
+                except TokenError:
+                    raise
                 except BumeranError as e:
                     item["detalle_error"] = str(e)
             if id_postulacion and id_cv:
                 try:
                     item["cv"] = self.cv(aviso_id, id_postulacion, id_cv, tipo_aviso=tipo_aviso)
+                except TokenError:
+                    raise
                 except BumeranError as e:
                     item["cv_error"] = str(e)
             resultado.append(item)
@@ -235,6 +245,28 @@ def _sync_cookie():
     return _actualizar_env(cambios)
 
 
+def _login_y_guardar_env(profile_dir=None, browser_path=None):
+    from login_browser import login_con_navegador
+
+    _cargar_env()
+    email = os.environ.get("BUMERAN_EMAIL")
+    password = os.environ.get("BUMERAN_PASSWORD")
+    if not email or not password:
+        raise BumeranError("Faltan BUMERAN_EMAIL y BUMERAN_PASSWORD en el entorno o en .env.")
+    base_url = (os.environ.get("BUMERAN_BASE_URL") or "https://www.bumeran.com.ar").rstrip("/")
+    sesion = login_con_navegador(
+        email, password, base_url=base_url,
+        profile_dir=profile_dir or os.environ.get("OPENBUMERAN_PROFILE_DIR") or None,
+        browser_path=browser_path or os.environ.get("BUMERAN_BROWSER") or None,
+    )
+    _actualizar_env({
+        "BUMERAN_TOKEN_AUTH": sesion["token_auth"],
+        "BUMERAN_TOKEN_EXPIRES_AT": sesion["expires_at"],
+        "BUMERAN_SESSION_JWT": sesion.get("session_jwt") or "",
+    })
+    return sesion
+
+
 def _emitir(data, output=None):
     texto = json.dumps(data, ensure_ascii=False, indent=2)
     if output:
@@ -250,6 +282,7 @@ def main(argv=None):
 
     sub.add_parser("avisos", help="Listar los avisos de la empresa")
     sub.add_parser("sync-cookie", help="Refrescar la cookie desde el navegador logueado")
+    sub.add_parser("login", help="Iniciar sesion automaticamente con el navegador y actualizar .env")
 
     p = sub.add_parser("postulantes", help="Listar (y opcionalmente completar) los postulantes de un aviso")
     p.add_argument("aviso_id")
@@ -279,6 +312,11 @@ def main(argv=None):
     if args.cmd == "sync-cookie":
         ruta = _sync_cookie()
         print(f"Cookies actualizadas en {ruta}", file=sys.stderr)
+        return 0
+
+    if args.cmd == "login":
+        sesion = _login_y_guardar_env()
+        print(f"Sesion iniciada; token valido hasta {_fecha_utc(sesion['expires_at'])}", file=sys.stderr)
         return 0
 
     cliente = Cliente()

@@ -3,4 +3,9 @@ name = "openbumeran"
 version = "0.1.0"
 description = "Ingeniería inversa de la API del portal de empresas de Bumeran + cliente en Python"
 requires-python = ">=3.10"
-dependencies = ["curl_cffi>=0.7"]
+dependencies = [
+    "curl_cffi>=0.7",
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.29",
+    "playwright>=1.40",
+]

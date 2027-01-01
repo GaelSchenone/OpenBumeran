@@ -11,13 +11,29 @@ tu propia cuenta de empresa y tus propios avisos.
 
 - Python 3.10+
 - [`uv`](https://docs.astral.sh/uv/)
-- Una sesión iniciada en el portal de empresas: <https://www.bumeran.com.ar/empresas/ingreso>
+- Para el login automático: Brave o Chromium instalado y un display (en
+  escritorio el `DISPLAY` normal; en servidor `xvfb-run`).
+- Para el modo manual: una sesión iniciada en el portal de empresas:
+  <https://www.bumeran.com.ar/empresas/ingreso>
 
 ## Configuración
 
-La autenticación usa la cookie `token_auth_v3` de tu sesión del portal. Copiala
-desde DevTools (Application → Cookies → `www.bumeran.com.ar`) a un archivo
-`.env` en la raíz del repo (no se versiona):
+Copiá `.env.example` a `.env` (no se versiona) y completá lo que corresponda.
+Hay dos formas de autenticarse:
+
+**A. Login automático (recomendado).** Poné usuario y contraseña de la cuenta
+empresa y corré `uv run bumeran.py login`: lanza Brave/Chromium de forma normal,
+completa el formulario y guarda `token_auth_v3`, su vencimiento y `sessionJwt`
+en `.env`. Requiere que la cuenta no tenga 2FA (la cuenta de prueba no tiene) y
+que Turnstile acepte el navegador.
+
+```
+BUMERAN_EMAIL=<email o usuario>
+BUMERAN_PASSWORD=<contraseña>
+```
+
+**B. Manual.** Copiá la cookie `token_auth_v3` desde DevTools
+(Application → Cookies → `www.bumeran.com.ar`) a `.env`:
 
 ```
 BUMERAN_TOKEN_AUTH=<valor de token_auth_v3>
@@ -32,13 +48,15 @@ Opcionalmente podés agregar `BUMERAN_SESSION_JWT` (valor de `sessionJwt` en
 > `token_expiration_auth_milis_v3` con el vencimiento: hora de login + 3 h. La
 > API solo acepta `token_auth_v3` hasta ese momento; después responde HTTP 500
 > `Internal Server Error` (no 401), aunque la cookie siga guardada en el
-> navegador. El cliente no renueva el token solo.
+> navegador. No hay endpoint de refresh: `refresh_token_auth_v3` no lo consume
+> ningún endpoint de la API.
 
 Para renovarlo:
 
-1. Tené abierta y logueada una pestaña de Bumeran empresas en el navegador
-   (`https://www.bumeran.com.ar/empresas/...`).
-2. Con la CLI [`browse`](https://github.com/steipete/browse) instalada, corré:
+1. **Automático**: `uv run bumeran.py login` (necesita `BUMERAN_EMAIL` y
+   `BUMERAN_PASSWORD`). En un servidor sin pantalla: `xvfb-run -a uv run python bumeran.py login`.
+2. **Desde el navegador logueado** (si tenés la pestaña de Bumeran abierta y la
+   CLI [`browse`](https://github.com/steipete/browse) instalada):
 
    ```bash
    uv run bumeran.py sync-cookie
@@ -47,10 +65,8 @@ Para renovarlo:
    Lee `token_auth_v3` y su vencimiento (`token_expiration_auth_milis_v3`) del
    navegador y reescribe `.env` (`BUMERAN_TOKEN_AUTH` y
    `BUMERAN_TOKEN_EXPIRES_AT`).
-3. Sin `browse`, copiá a mano `token_auth_v3` desde DevTools
-   (Application → Cookies → `www.bumeran.com.ar`) a `.env`; opcionalmente
-   copiá también `token_expiration_auth_milis_v3` a
-   `BUMERAN_TOKEN_EXPIRES_AT`.
+3. **A mano**: copiá `token_auth_v3` desde DevTools a `.env`; opcionalmente
+   copiá también `token_expiration_auth_milis_v3` a `BUMERAN_TOKEN_EXPIRES_AT`.
 
 Si `BUMERAN_TOKEN_EXPIRES_AT` está en `.env` y ya pasó, el cliente ni siquiera
 llama a la API: avisa que el token venció e indica cómo renovarlo. Si la API
@@ -60,6 +76,7 @@ vencimiento o validez del token.
 ## Uso
 
 ```bash
+uv run bumeran.py login
 uv run bumeran.py avisos
 uv run bumeran.py postulantes 1118716404
 uv run bumeran.py postulantes 1118716404 --full -o postulantes.json
@@ -92,6 +109,45 @@ Ejemplo de salida con `--full`:
   }
 ]
 ```
+
+## Servicio HTTP + worker de renovación
+
+`server.py` empaqueta la API (FastAPI) y el worker que mantiene la sesión
+renovándose sola con el navegador cada vez que el token está por vencer:
+
+```bash
+# local (necesita DISPLAY o xvfb-run; usa BUMERAN_EMAIL/BUMERAN_PASSWORD)
+OPENBUMERAN_API_KEY=mi-clave uv run python server.py
+curl http://localhost:8000/health
+curl -H "X-API-Key: mi-clave" http://localhost:8000/avisos
+curl -H "X-API-Key: mi-clave" "http://localhost:8000/avisos/1118716404/postulantes?full=true"
+```
+
+Endpoints: `GET /health`, `POST /sesion/renovar`, `GET /avisos`,
+`GET /avisos/{id}/totales`, `GET /avisos/{id}/postulantes` (`?full=true`),
+`GET /avisos/{id}/cv/{idPostulacion}/{idCv}`,
+`GET /postulaciones/{idPostulacion}`. Si `OPENBUMERAN_API_KEY` está definida,
+todos salvo `/health` exigen el header `X-API-Key`.
+
+- Credenciales: `BUMERAN_EMAIL` / `BUMERAN_PASSWORD` (en producción, desde
+  Azure Key Vault).
+- Estado de sesión: `OPENBUMERAN_STATE_FILE` (default `state.json`, chmod 600);
+  perfil de Chromium: `OPENBUMERAN_PROFILE_DIR`.
+- Ajustes del worker: `OPENBUMERAN_WORKER=0` lo desactiva,
+  `OPENBUMERAN_MARGEN_MIN` (default 15) y `OPENBUMERAN_WORKER_INTERVAL`
+  (default 60 s).
+
+### Azure
+
+Hay una guía en [docs/AZURE.md](docs/AZURE.md) (Dockerfile incluido).
+
+> **No probamos nada en Azure todavía.** El login automático se validó en local
+> con Brave/Chromium lanzado de forma normal (headed) y controlado por CDP, que
+> pasó Turnstile desde una IP residencial. Falta confirmar si Turnstile acepta
+> el login desde una IP de datacenter de Azure y si el Chromium de Debian bajo
+> `xvfb-run` se comporta igual; si no, la alternativa es correr el worker
+> on-prem o usar la integración oficial. Ver más detalles y riesgos en
+> [docs/AZURE.md](docs/AZURE.md).
 
 ## Endpoints
 
