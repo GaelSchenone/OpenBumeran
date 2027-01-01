@@ -9,6 +9,7 @@ escritorio usa el DISPLAY del sistema; en servidores se ejecuta bajo `xvfb-run`.
 import glob
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
@@ -19,6 +20,78 @@ from pathlib import Path
 
 class LoginError(Exception):
     pass
+
+
+def _argumentos_navegador(navegador, perfil, puerto, root=False):
+    args = [
+        navegador,
+        f"--user-data-dir={perfil}",
+        f"--remote-debugging-port={puerto}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-features=Translate",
+        "--disable-dev-shm-usage",
+        "--window-size=1366,900",
+        "about:blank",
+    ]
+    if root:
+        # Chromium no arranca como root sin este flag (tipico en contenedores).
+        args.insert(1, "--no-sandbox")
+    return args
+
+
+def _sesion_cookie_nueva(cookies, token_viejo, expira_vieja):
+    if "token_auth_v3" not in cookies or "token_expiration_auth_milis_v3" not in cookies:
+        return False
+    if token_viejo is not None and cookies["token_auth_v3"] == token_viejo:
+        return False
+    if expira_vieja is not None and cookies["token_expiration_auth_milis_v3"] == expira_vieja:
+        return False
+    return True
+
+
+def _es_pantalla_2fa(texto):
+    t = (texto or "").lower()
+    if "código" not in t and "codigo" not in t:
+        return False
+    return any(pista in t for pista in (
+        "6 dígitos", "6 digitos", "código de acceso", "codigo de acceso",
+        "enviamos un código", "enviamos un codigo", "ingresá el código", "ingresa el código",
+    ))
+
+
+def _cerrar_proceso(proceso):
+    if proceso is None:
+        return
+    if os.name == "posix":
+        try:
+            os.killpg(proceso.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    else:
+        try:
+            proceso.terminate()
+        except Exception:
+            pass
+    try:
+        proceso.wait(timeout=5)
+        return
+    except Exception:
+        pass
+    if os.name == "posix":
+        try:
+            os.killpg(proceso.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    else:
+        try:
+            proceso.kill()
+        except Exception:
+            pass
+    try:
+        proceso.wait(timeout=5)
+    except Exception:
+        pass
 
 
 def _puerto_libre():
@@ -69,12 +142,17 @@ def _esperar_cdp(puerto, proceso, timeout=25):
     raise LoginError("El navegador no abrio el puerto de depuracion CDP a tiempo.")
 
 
-def login_con_navegador(email, password, base_url="https://www.bumeran.com.ar", profile_dir=None, browser_path=None, timeout=90):
-    """Inicia sesion y devuelve {token_auth, expires_at, session_jwt, refresh_token}."""
+def login_con_navegador(email, password, base_url="https://www.bumeran.com.ar", profile_dir=None, browser_path=None, timeout=None):
+    """Inicia sesion y devuelve {token_auth, expires_at, session_jwt}."""
     if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
         raise LoginError("No hay DISPLAY. En un servidor ejecuta el proceso bajo `xvfb-run`.")
     from playwright.sync_api import sync_playwright
 
+    if timeout is None:
+        try:
+            timeout = float(os.environ.get("BUMERAN_LOGIN_TIMEOUT", "45"))
+        except ValueError:
+            timeout = 45
     base_url = base_url.rstrip("/")
     navegador = encontrar_navegador(browser_path)
     temporal = profile_dir is None
@@ -85,21 +163,12 @@ def login_con_navegador(email, password, base_url="https://www.bumeran.com.ar", 
         Path(perfil).mkdir(parents=True, exist_ok=True)
 
     puerto = _puerto_libre()
-    args = [
-        navegador,
-        f"--user-data-dir={perfil}",
-        f"--remote-debugging-port={puerto}",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--disable-features=Translate",
-        "--window-size=1366,900",
-        "about:blank",
-    ]
-    if hasattr(os, "geteuid") and os.geteuid() == 0:
-        # Chromium no arranca como root sin este flag (tipico en contenedores).
-        args.insert(1, "--no-sandbox")
-
-    proceso = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    root = hasattr(os, "geteuid") and os.geteuid() == 0
+    args = _argumentos_navegador(navegador, perfil, puerto, root=root)
+    popen_kwargs = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+    proceso = subprocess.Popen(args, **popen_kwargs)
     playwright = None
     try:
         _esperar_cdp(puerto, proceso)
@@ -108,6 +177,9 @@ def login_con_navegador(email, password, base_url="https://www.bumeran.com.ar", 
         ctx = browser.contexts[0] if browser.contexts else browser.new_context()
         page = ctx.new_page()
         try:
+            cookies_previas = {c["name"]: c["value"] for c in ctx.cookies(base_url)}
+            token_viejo = cookies_previas.get("token_auth_v3")
+            expira_vieja = cookies_previas.get("token_expiration_auth_milis_v3")
             page.goto(f"{base_url}/empresas/ingreso", wait_until="domcontentloaded", timeout=30000)
             page.wait_for_selector("#user", timeout=30000)
             page.fill("#user", email)
@@ -119,7 +191,7 @@ def login_con_navegador(email, password, base_url="https://www.bumeran.com.ar", 
             cookies = {}
             while time.time() < fin:
                 cookies = {c["name"]: c["value"] for c in ctx.cookies(base_url)}
-                if "token_auth_v3" in cookies and "token_expiration_auth_milis_v3" in cookies:
+                if _sesion_cookie_nueva(cookies, token_viejo, expira_vieja):
                     break
                 try:
                     texto = page.evaluate("document.body.innerText") or ""
@@ -129,11 +201,13 @@ def login_con_navegador(email, password, base_url="https://www.bumeran.com.ar", 
                     raise LoginError("Turnstile rechazo el navegador (no pudo verificar).")
                 if "El correo y/o la contraseña no coinciden" in texto:
                     raise LoginError("Bumeran rechazo las credenciales (usuario o contraseña incorrectos).")
+                if _es_pantalla_2fa(texto):
+                    raise LoginError("La cuenta pide 2FA (codigo por mail); el login automatico no lo soporta.")
                 page.wait_for_timeout(500)
             else:
                 raise LoginError(
                     "No aparecio la cookie de sesion en el tiempo esperado "
-                    "(puede ser un challenge de Turnstile o un pedido de 2FA)."
+                    "(puede ser un challenge de Turnstile)."
                 )
 
             expira = cookies.get("token_expiration_auth_milis_v3")
@@ -148,8 +222,6 @@ def login_con_navegador(email, password, base_url="https://www.bumeran.com.ar", 
                 "token_auth": cookies["token_auth_v3"],
                 "expires_at": int(expira),
                 "session_jwt": session_jwt,
-                "refresh_token": cookies.get("refresh_token_auth_v3") or "",
-                "obtenido_en": int(time.time() * 1000),
             }
         finally:
             try:
@@ -162,10 +234,6 @@ def login_con_navegador(email, password, base_url="https://www.bumeran.com.ar", 
                 playwright.stop()
             except Exception:
                 pass
-        proceso.terminate()
-        try:
-            proceso.wait(timeout=5)
-        except Exception:
-            proceso.kill()
+        _cerrar_proceso(proceso)
         if temporal:
             shutil.rmtree(perfil, ignore_errors=True)

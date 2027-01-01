@@ -38,6 +38,9 @@ def _cargar_env():
         os.environ.setdefault(clave.strip(), valor.strip().strip('"').strip("'"))
 
 
+_cargar_env()
+
+
 class BumeranError(Exception):
     pass
 
@@ -59,13 +62,13 @@ def _fecha_utc(ms):
 
 class Cliente:
     def __init__(self, token_auth=None, base_url=None, site_id=None, token_expires_at=None, session_jwt=None):
-        _cargar_env()
         token = token_auth or os.environ.get("BUMERAN_TOKEN_AUTH")
         if not token:
             raise BumeranError(
                 "Falta BUMERAN_TOKEN_AUTH en el entorno o en .env "
                 "(cookie token_auth_v3 del portal de empresas)."
             )
+        self.token_auth = token
         self.base_url = (base_url or os.environ.get("BUMERAN_BASE_URL") or "https://www.bumeran.com.ar").rstrip("/")
         self.site_id = site_id or os.environ.get("BUMERAN_SITE_ID") or "BMAR"
         self.http = requests.Session(impersonate="chrome")
@@ -93,7 +96,7 @@ class Cliente:
         headers = {**self.headers, **kwargs.pop("headers", {})}
         url = self.base_url + path
         r = self.http.request(metodo, url, headers=headers, timeout=60, **kwargs)
-        if r.status_code in (401, 403) or (r.status_code == 500 and "Internal Server Error" in r.text):
+        if r.status_code == 401 or (r.status_code == 500 and r.text.strip() == '"Internal Server Error"'):
             raise TokenError(
                 f"{metodo} {path} -> HTTP {r.status_code}: token de sesion vencido o invalido "
                 "(la API devuelve 500 en vez de 401 cuando el token no sirve). "
@@ -168,40 +171,73 @@ class Cliente:
         path = f"/api-company/empresas/avisos/{aviso_id}/postulaciones/{id_postulacion}/cvPostulacion/{id_cv}{query}"
         return self._req("GET", path)
 
-    def postulantes_completos(self, aviso_id, page_size=50, sort="RELEVANTES", tipo="POSTULACION", tipo_aviso=None):
-        """Postulantes + detalle de cada postulacion + CV completo."""
-        if tipo_aviso is None:
+    def _tipo_aviso(self, aviso_id, tipo_aviso=None):
+        if tipo_aviso is not None:
+            return tipo_aviso
+        try:
+            return (self.aviso(aviso_id) or {}).get("tipoDeAviso")
+        except TokenError:
+            raise
+        except BumeranError:
+            return None
+
+    def _enriquecer_documento(self, doc, aviso_id, tipo_aviso=None):
+        post = doc.get("postulacion") or {}
+        curr = doc.get("curriculum") or {}
+        id_postulacion = post.get("id")
+        id_cv = curr.get("id")
+        item = {"resumen": doc}
+        if id_postulacion:
             try:
-                tipo_aviso = (self.aviso(aviso_id) or {}).get("tipoDeAviso")
-            except BumeranError:
-                tipo_aviso = None
+                item["detalle"] = self.postulacion(id_postulacion, id_cv, tipo_aviso)
+            except TokenError:
+                raise
+            except BumeranError as e:
+                item["detalle_error"] = str(e)
+        if id_postulacion and id_cv:
+            try:
+                item["cv"] = self.cv(aviso_id, id_postulacion, id_cv, tipo_aviso=tipo_aviso)
+            except TokenError:
+                raise
+            except BumeranError as e:
+                item["cv_error"] = str(e)
+        return item
+
+    def postulantes_completos_pagina(self, aviso_id, page=0, page_size=20, sort="RELEVANTES",
+                                     tipo="POSTULACION", tipo_aviso=None):
+        """Una pagina de postulantes con detalle y CV (acota las llamadas por request)."""
+        tipo_aviso = self._tipo_aviso(aviso_id, tipo_aviso)
+        data = self._pagina_postulaciones(aviso_id, page, page_size, sort, tipo)
+        lote = data.get("documentos") or []
+        total = data.get("total")
+        if total is None:
+            total = (data.get("paginacion") or {}).get("itemsTotales", 0)
+        documentos = [self._enriquecer_documento(doc, aviso_id, tipo_aviso) for doc in lote]
+        return {"documentos": documentos, "total": total, "pagina": page, "itemsPorPagina": page_size}
+
+    def postulantes_completos(self, aviso_id, page_size=50, sort="RELEVANTES", tipo="POSTULACION", tipo_aviso=None):
+        """Postulantes + detalle de cada postulacion + CV completo (recorre todas las paginas)."""
+        tipo_aviso = self._tipo_aviso(aviso_id, tipo_aviso)
         resultado = []
-        for doc in self.postulantes(aviso_id, page_size, sort, tipo):
-            post = doc.get("postulacion") or {}
-            curr = doc.get("curriculum") or {}
-            id_postulacion = post.get("id")
-            id_cv = curr.get("id")
-            item = {"resumen": doc}
-            if id_postulacion:
-                try:
-                    item["detalle"] = self.postulacion(id_postulacion, id_cv, tipo_aviso)
-                except TokenError:
-                    raise
-                except BumeranError as e:
-                    item["detalle_error"] = str(e)
-            if id_postulacion and id_cv:
-                try:
-                    item["cv"] = self.cv(aviso_id, id_postulacion, id_cv, tipo_aviso=tipo_aviso)
-                except TokenError:
-                    raise
-                except BumeranError as e:
-                    item["cv_error"] = str(e)
-            resultado.append(item)
+        page = 0
+        while True:
+            data = self._pagina_postulaciones(aviso_id, page, page_size, sort, tipo)
+            lote = data.get("documentos") or []
+            for doc in lote:
+                resultado.append(self._enriquecer_documento(doc, aviso_id, tipo_aviso))
+            total = data.get("total")
+            if total is None:
+                total = (data.get("paginacion") or {}).get("itemsTotales", 0)
+            if not lote or len(resultado) >= total:
+                break
+            page += 1
+            if page > 10_000:
+                raise BumeranError("Demasiadas paginas; corto para evitar un loop.")
         return resultado
 
 
-def _actualizar_env(valores):
-    env_file = AQUI / ".env"
+def _actualizar_env(valores, env_file=None):
+    env_file = Path(env_file) if env_file is not None else (AQUI / ".env")
     lineas = env_file.read_text().splitlines() if env_file.exists() else []
     pendientes = dict(valores)
     salida = []
@@ -213,8 +249,11 @@ def _actualizar_env(valores):
                 continue
         salida.append(linea)
     salida.extend(f"{k}={v}" for k, v in pendientes.items())
-    env_file.write_text("\n".join(salida) + "\n")
-    os.chmod(env_file, 0o600)
+    env_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = env_file.with_suffix(env_file.suffix + ".tmp")
+    tmp.write_text("\n".join(salida) + "\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, env_file)
     return env_file
 
 
@@ -248,7 +287,6 @@ def _sync_cookie():
 def _login_y_guardar_env(profile_dir=None, browser_path=None):
     from login_browser import login_con_navegador
 
-    _cargar_env()
     email = os.environ.get("BUMERAN_EMAIL")
     password = os.environ.get("BUMERAN_PASSWORD")
     if not email or not password:

@@ -41,6 +41,49 @@ class TestPaginacion(unittest.TestCase):
         self.assertEqual([d["id"] for d in docs], [1, 2])
 
 
+class FakeClienteCompleto(Cliente):
+    def __init__(self, docs, total):
+        self.docs = docs
+        self.total = total
+        self.detalles = []
+        self.cvs = []
+        self.pagina_args = None
+
+    def _pagina_postulaciones(self, aviso_id, page, page_size, sort, tipo):
+        self.pagina_args = (aviso_id, page, page_size, sort, tipo)
+        return {"documentos": self.docs, "total": self.total}
+
+    def aviso(self, aviso_id):
+        return {"tipoDeAviso": "Gratis"}
+
+    def postulacion(self, id_postulacion, id_cv=None, tipo_aviso=None):
+        self.detalles.append((id_postulacion, id_cv, tipo_aviso))
+        return {"id": id_postulacion}
+
+    def cv(self, aviso_id, id_postulacion, id_cv, screening=False, tipo_aviso=None):
+        self.cvs.append((id_postulacion, id_cv, tipo_aviso))
+        return {"cv": id_cv}
+
+
+class TestCompletosPaginado(unittest.TestCase):
+    def test_solo_enriquece_la_pagina_pedida(self):
+        docs = [
+            {"postulacion": {"id": 10}, "curriculum": {"id": 100}},
+            {"postulacion": {"id": 11}, "curriculum": {"id": 101}},
+        ]
+        cliente = FakeClienteCompleto(docs, total=7)
+        data = cliente.postulantes_completos_pagina("123", page=1, page_size=2)
+        self.assertEqual(data["total"], 7)
+        self.assertEqual(data["pagina"], 1)
+        self.assertEqual(data["itemsPorPagina"], 2)
+        self.assertEqual(len(data["documentos"]), 2)
+        self.assertEqual(cliente.pagina_args, ("123", 1, 2, "RELEVANTES", "POSTULACION"))
+        self.assertEqual(len(cliente.detalles), 2)
+        self.assertEqual(len(cliente.cvs), 2)
+        self.assertEqual(cliente.detalles[0], (10, 100, "Gratis"))
+        self.assertEqual(cliente.cvs[0], (10, 100, "Gratis"))
+
+
 class TestExpiracion(unittest.TestCase):
     def test_sin_expiracion_no_vence(self):
         self.assertFalse(token_vencido(None, ahora_ms=1000))

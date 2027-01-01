@@ -28,8 +28,12 @@ Un solo contenedor (`Dockerfile`) con:
   `OPENBUMERAN_STATE_FILE`.
 - **Perfil de Chromium** persistente en `OPENBUMERAN_PROFILE_DIR` para que
   Cloudflare vea un navegador con historia.
-- Si la API recibe un token rechazado (401/403/500 `Internal Server Error`),
-  renueva la sesión y reintenta una vez.
+- Si la API recibe un token rechazado (401 o 500 `Internal Server Error`
+  exacto), renueva la sesión y reintenta una vez; los 403 se devuelven como
+  error sin relogin.
+- Los intentos de login tienen cooldown exponencial tras un fallo
+  (`OPENBUMERAN_COOLDOWN_BASE_S` / `OPENBUMERAN_COOLDOWN_MAX_S`) y un lock de
+  archivo en `/data` evita logins simultáneos entre procesos.
 
 Estado y credenciales:
 
@@ -66,11 +70,13 @@ Estado y credenciales:
 
    - `BUMERAN_EMAIL` (secret ref a `bumeran-email`)
    - `BUMERAN_PASSWORD` (secret ref a `bumeran-password`)
-   - `OPENBUMERAN_API_KEY` (secret ref a `openbumeran-api-key`)
+   - `OPENBUMERAN_API_KEY` (secret ref a `openbumeran-api-key`; obligatoria)
    - `OPENBUMERAN_STATE_FILE=/data/state.json`
    - `OPENBUMERAN_PROFILE_DIR=/data/chromium-profile`
    - `BUMERAN_SITE_ID=BMAR`
-   - opcional: `BUMERAN_BROWSER=/usr/bin/chromium` (si no lo encuentra solo)
+   - opcionales: `BUMERAN_LOGIN_TIMEOUT=45`,
+     `OPENBUMERAN_COOLDOWN_BASE_S=300`, `OPENBUMERAN_COOLDOWN_MAX_S=3600`,
+     `BUMERAN_BROWSER=/usr/bin/chromium` (si no lo encuentra solo)
 
    El `CMD` de la imagen ya arranca `xvfb-run -a ... python server.py`.
 
@@ -78,27 +84,30 @@ Estado y credenciales:
 
    ```bash
    curl https://<app-url>/health
+   curl -H "X-API-Key: <api-key>" https://<app-url>/status
    curl -H "X-API-Key: <api-key>" https://<app-url>/avisos
    ```
 
 5. Validar el primer login: en los logs debería verse la renovación de sesión y
-   en `/health` el campo `expira`. Si los logs muestran error de Turnstile o
+   en `/status` el campo `expira`. Si los logs muestran error de Turnstile o
    timeout, revisar el aviso de arriba.
 
 ## Endpoints
 
 | Método | Path | Descripción |
 |---|---|---|
-| GET | `/health` | Estado del servicio y de la sesión (sin token) |
+| GET | `/health` | Liveness público (`{"ok": true}`) |
+| GET | `/status` | Estado de la sesión y último error (requiere API key) |
 | POST | `/sesion/renovar` | Fuerza un login nuevo (requiere API key) |
 | GET | `/avisos` | Avisos de la empresa |
 | GET | `/avisos/{id}/totales` | Totales de postulantes del aviso |
-| GET | `/avisos/{id}/postulantes` | Lista completa paginada (`?full=true` agrega detalle + CV) |
+| GET | `/avisos/{id}/postulantes` | Lista completa; con `?full=true&page=&page_size=` enriquece una página con detalle + CV (máx. 25) |
 | GET | `/avisos/{id}/cv/{idPostulacion}/{idCv}` | CV completo de una postulación |
 | GET | `/postulaciones/{idPostulacion}` | Detalle de una postulación |
 
-Si `OPENBUMERAN_API_KEY` está definida, todos los endpoints salvo `/health`
-requieren el header `X-API-Key`.
+`OPENBUMERAN_API_KEY` es obligatoria: si falta, el servicio no arranca (solo
+para desarrollo local existe `OPENBUMERAN_ALLOW_NO_AUTH=1`). Todos los endpoints
+salvo `/health` requieren el header `X-API-Key`.
 
 ## Riesgos a tener en cuenta
 
@@ -108,7 +117,7 @@ requieren el header `X-API-Key`.
   ejecutivo de cuenta y tenga un plan B (worker on-prem o integración oficial).
 - **2FA**: el login automático asume que la cuenta de Bumeran **no tiene 2FA**
   (es el caso de la cuenta usada en las pruebas). Si Bumeran pide un código de
-  6 dígitos, el worker no puede resolverlo: el login falla, `/health` devuelve
+  6 dígitos, el worker no puede resolverlo: el login falla, `/status` devuelve
   `conectado: false` y el error queda en `ultimo_error` y en los logs. No hay
   UI para ingresar el código; como workaround se puede obtener el token a mano
   (login en navegador + `sync-cookie`) y cargarlo en el estado o en
@@ -116,7 +125,12 @@ requieren el header `X-API-Key`.
   la lectura del código desde la casilla de mail (no implementado).
 - **Frecuencia**: cada login crea una sesión nueva; con la renovación a 3 h son
   ~8 logins/día si el token se renueva siempre. Se puede bajar el volumen
-  renovando solo cuando hace falta (por ejemplo al inicio de cada sync).
+  renovando solo cuando hace falta (por ejemplo al inicio de cada sync). Los
+  fallos de login tienen cooldown exponencial para no martillar la cuenta.
+- **Datos**: `state.json` y el perfil de Chromium contienen credenciales de
+  sesión (cookies); el volumen `/data` debe ser privado. No se guarda el
+  `refresh_token` en `state.json`, pero el perfil del navegador sí conserva
+  cookies.
 - **Shell del contenedor**: el login automático necesita `xvfb` + Chromium; la
   imagen es más pesada (~1.5 GB) y no arranca en Azure Functions Linux
   Consumption. Usar Container Apps o App Service en contenedor.

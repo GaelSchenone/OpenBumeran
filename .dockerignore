@@ -3,6 +3,6 @@
 .venv
 __pycache__
 *.pyc
-state.json
+state.json*
 chromium-profile/
 postulantes*.json

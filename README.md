@@ -117,8 +117,8 @@ si la cuenta de Bumeran no tiene 2FA activado** (la cuenta usada en las pruebas
 no lo tiene). Si Bumeran pide un código de 6 dígitos:
 
 - el login automático no puede completar el código: falla por timeout; en el
-  servidor `/health` muestra `conectado: false` y el detalle en `ultimo_error`
-  (también queda en los logs);
+  servidor `GET /status` (con API key) muestra `conectado: false` y el detalle
+  en `ultimo_error` (también queda en los logs);
 - no hay UI para ingresar el código;
 - como workaround temporal, se puede iniciar sesión a mano en el navegador y
   correr `bumeran.py sync-cookie` en local para actualizar `.env`, o cargar el
@@ -135,23 +135,40 @@ renovándose sola con el navegador cada vez que el token está por vencer:
 # local (necesita DISPLAY o xvfb-run; usa BUMERAN_EMAIL/BUMERAN_PASSWORD)
 OPENBUMERAN_API_KEY=mi-clave uv run python server.py
 curl http://localhost:8000/health
+curl -H "X-API-Key: mi-clave" http://localhost:8000/status
 curl -H "X-API-Key: mi-clave" http://localhost:8000/avisos
-curl -H "X-API-Key: mi-clave" "http://localhost:8000/avisos/1118716404/postulantes?full=true"
+curl -H "X-API-Key: mi-clave" "http://localhost:8000/avisos/1118716404/postulantes?full=true&page=0&page_size=20"
 ```
 
-Endpoints: `GET /health`, `POST /sesion/renovar`, `GET /avisos`,
-`GET /avisos/{id}/totales`, `GET /avisos/{id}/postulantes` (`?full=true`),
-`GET /avisos/{id}/cv/{idPostulacion}/{idCv}`,
-`GET /postulaciones/{idPostulacion}`. Si `OPENBUMERAN_API_KEY` está definida,
-todos salvo `/health` exigen el header `X-API-Key`.
+`OPENBUMERAN_API_KEY` es **obligatoria**: si falta, el servicio no arranca. Solo
+para desarrollo local se puede usar `OPENBUMERAN_ALLOW_NO_AUTH=1`.
+
+Endpoints:
+
+- `GET /health`: liveness público, solo `{"ok": true}`.
+- `GET /status`: estado de la sesión y último error (requiere `X-API-Key`).
+- `POST /sesion/renovar`: fuerza un login nuevo.
+- `GET /avisos`, `GET /avisos/{id}/totales`.
+- `GET /avisos/{id}/postulantes`: con `full=false` devuelve la lista completa
+  paginada por la API de Bumeran; con `full=true` enriquece **solo una página**
+  con detalle + CV (`page`, `page_size` máximo 25) y devuelve
+  `{documentos, total, pagina, itemsPorPagina}`.
+- `GET /avisos/{id}/cv/{idPostulacion}/{idCv}`.
+- `GET /postulaciones/{idPostulacion}`.
+
+Detalles operativos:
 
 - Credenciales: `BUMERAN_EMAIL` / `BUMERAN_PASSWORD` (en producción, desde
   Azure Key Vault).
 - Estado de sesión: `OPENBUMERAN_STATE_FILE` (default `state.json`, chmod 600);
   perfil de Chromium: `OPENBUMERAN_PROFILE_DIR`.
 - Ajustes del worker: `OPENBUMERAN_WORKER=0` lo desactiva,
-  `OPENBUMERAN_MARGEN_MIN` (default 15) y `OPENBUMERAN_WORKER_INTERVAL`
-  (default 60 s).
+  `OPENBUMERAN_MARGEN_MIN` (default 15), `OPENBUMERAN_WORKER_INTERVAL`
+  (default 60 s), `OPENBUMERAN_COOLDOWN_BASE_S` / `OPENBUMERAN_COOLDOWN_MAX_S`
+  (pausa tras login fallido, default 300 s y 3600 s) y `BUMERAN_LOGIN_TIMEOUT`
+  (default 45 s).
+- El login y la escritura de `state.json` usan lock de archivo para evitar
+  sesiones duplicadas; aun así se recomienda 1 réplica.
 
 ### Azure
 

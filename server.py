@@ -13,23 +13,30 @@ Configuracion por variables de entorno (en Azure se referencian desde Key Vault)
   OPENBUMERAN_WORKER=0              desactiva el worker de renovacion
   OPENBUMERAN_MARGEN_MIN=15         renueva cuando faltan estos minutos
   OPENBUMERAN_WORKER_INTERVAL=60    cada cuantos segundos revisa el worker
-  BUMERAN_BASE_URL, BUMERAN_SITE_ID, BUMERAN_BROWSER
+  OPENBUMERAN_COOLDOWN_BASE_S=300  pausa tras login fallido (crece hasta *_MAX_S)
+  BUMERAN_LOGIN_TIMEOUT=45, BUMERAN_BASE_URL, BUMERAN_SITE_ID, BUMERAN_BROWSER
 """
 
 import json
 import logging
 import os
+import secrets
 import threading
 import time
-from contextlib import asynccontextmanager
+import uuid
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
+from typing import Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 
-from bumeran import BumeranError, Cliente, TokenError, _cargar_env, _fecha_utc, token_vencido
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
+
+from bumeran import BumeranError, Cliente, TokenError, _fecha_utc, token_vencido
 from login_browser import LoginError, login_con_navegador
-
-_cargar_env()
 
 log = logging.getLogger("openbumeran")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -40,11 +47,14 @@ AQUI = Path(__file__).resolve().parent
 class Sesion:
     """Mantiene token + vencimiento, y los renueva con login en navegador."""
 
+    CAMPOS_ESTADO = ("token_auth", "expires_at", "session_jwt", "actualizado_en")
+
     def __init__(self, state_file=None, profile_dir=None, login_fn=None, margen_min=None,
-                 base_url=None, site_id=None):
+                 base_url=None, site_id=None, cooldown_base_s=None, cooldown_max_s=None):
         self.state_file = Path(
             state_file or os.environ.get("OPENBUMERAN_STATE_FILE") or (AQUI / "state.json")
         )
+        self.lock_file = self.state_file.with_suffix(self.state_file.suffix + ".lock")
         self.profile_dir = str(
             profile_dir or os.environ.get("OPENBUMERAN_PROFILE_DIR") or (AQUI / "chromium-profile")
         )
@@ -53,7 +63,15 @@ class Sesion:
         self.base_url = (base_url or os.environ.get("BUMERAN_BASE_URL") or "https://www.bumeran.com.ar").rstrip("/")
         self.site_id = site_id or os.environ.get("BUMERAN_SITE_ID") or "BMAR"
         self.login_fn = login_fn or login_con_navegador
+        self.cooldown_base_s = float(
+            cooldown_base_s if cooldown_base_s is not None else os.environ.get("OPENBUMERAN_COOLDOWN_BASE_S", "300")
+        )
+        self.cooldown_max_s = float(
+            cooldown_max_s if cooldown_max_s is not None else os.environ.get("OPENBUMERAN_COOLDOWN_MAX_S", "3600")
+        )
         self._lock = threading.Lock()
+        self._fallos_login = 0
+        self._cooldown_hasta = 0.0
         self.ultimo_error = None
         self.estado = self._leer_estado()
 
@@ -62,7 +80,7 @@ class Sesion:
             try:
                 data = json.loads(self.state_file.read_text())
                 if isinstance(data, dict) and data.get("token_auth"):
-                    return data
+                    return {k: data.get(k) for k in self.CAMPOS_ESTADO if k in data}
             except Exception as e:
                 log.warning("No pude leer %s: %s", self.state_file, e)
         token = os.environ.get("BUMERAN_TOKEN_AUTH")
@@ -83,6 +101,27 @@ class Sesion:
         os.replace(tmp, self.state_file)
         self.estado = estado
 
+    @contextmanager
+    def _bloqueo_archivo(self):
+        if fcntl is None:
+            yield
+            return
+        self.lock_file.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.lock_file, "a+") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
+
+    def cooldown_restante(self):
+        return max(0.0, self._cooldown_hasta - time.time())
+
+    def _registrar_fallo_login(self):
+        self._fallos_login += 1
+        espera = min(self.cooldown_max_s, self.cooldown_base_s * (2 ** (self._fallos_login - 1)))
+        self._cooldown_hasta = time.time() + espera
+
     def token_valido(self, margen_ms=0):
         expira = self.estado.get("expires_at")
         if not self.estado.get("token_auth") or not expira:
@@ -99,25 +138,38 @@ class Sesion:
             browser_path=os.environ.get("BUMERAN_BROWSER") or None,
         )
 
-    def renovar(self, forzar=False):
+    def renovar(self, forzar=False, token_fallido=None):
         with self._lock:
-            if not forzar and self.token_valido(margen_ms=self.margen_ms):
-                return self.estado
-            try:
-                datos = self._login_real()
-            except Exception as e:
-                self.ultimo_error = f"{type(e).__name__}: {e}"
-                raise
-            estado = {
-                "token_auth": datos["token_auth"],
-                "expires_at": int(datos["expires_at"]),
-                "session_jwt": datos.get("session_jwt") or "",
-                "refresh_token": datos.get("refresh_token") or "",
-                "actualizado_en": int(time.time() * 1000),
-            }
-            self._guardar_estado(estado)
-            self.ultimo_error = None
-            return estado
+            with self._bloqueo_archivo():
+                self.estado = self._leer_estado()
+                if (token_fallido is not None
+                        and self.estado.get("token_auth") != token_fallido
+                        and self.token_valido()):
+                    return self.estado
+                if not forzar and self.token_valido(margen_ms=self.margen_ms):
+                    return self.estado
+                restante = self.cooldown_restante()
+                if restante > 0:
+                    raise BumeranError(
+                        f"Login en pausa por intento fallido; reintentar en {int(restante)} s."
+                    )
+                try:
+                    datos = self._login_real()
+                except Exception as e:
+                    self.ultimo_error = f"{type(e).__name__}: {e}"
+                    self._registrar_fallo_login()
+                    raise
+                estado = {
+                    "token_auth": datos["token_auth"],
+                    "expires_at": int(datos["expires_at"]),
+                    "session_jwt": datos.get("session_jwt") or "",
+                    "actualizado_en": int(time.time() * 1000),
+                }
+                self._guardar_estado(estado)
+                self.ultimo_error = None
+                self._fallos_login = 0
+                self._cooldown_hasta = 0.0
+                return estado
 
     def cliente(self):
         if not self.token_valido():
@@ -142,8 +194,11 @@ class Sesion:
         try:
             return fn(cliente)
         except TokenError:
+            token_fallido = getattr(cliente, "token_auth", None)
+            if not isinstance(token_fallido, str):
+                token_fallido = None
             log.warning("La API rechazo el token; renovando sesion y reintentando una vez...")
-            self.renovar(forzar=True)
+            self.renovar(forzar=True, token_fallido=token_fallido)
             return fn(self.cliente())
 
     def estado_publico(self):
@@ -154,25 +209,31 @@ class Sesion:
             "expira": _fecha_utc(expira) if expira else None,
             "expira_ms": int(expira) if expira else None,
             "actualizado_en": estado.get("actualizado_en"),
+            "cooldown_restante_s": int(self.cooldown_restante()),
             "ultimo_error": self.ultimo_error,
         }
 
 
 def worker_loop(sesion, stop_event, intervalo=None):
     intervalo = float(intervalo if intervalo is not None else os.environ.get("OPENBUMERAN_WORKER_INTERVAL", "60"))
-    fallos = 0
     while not stop_event.is_set():
         try:
             if not sesion.token_valido(margen_ms=sesion.margen_ms):
-                log.info("Token vencido o por vencer; renovando sesion con navegador...")
-                sesion.renovar()
-                log.info("Sesion renovada; vence %s", _fecha_utc(sesion.estado.get("expires_at")))
-            fallos = 0
+                restante = sesion.cooldown_restante() if hasattr(sesion, "cooldown_restante") else 0
+                if restante <= 0:
+                    log.info("Token vencido o por vencer; renovando sesion con navegador...")
+                    sesion.renovar()
+                    log.info("Sesion renovada; vence %s", _fecha_utc(sesion.estado.get("expires_at")))
         except Exception as e:
-            fallos += 1
-            sesion.ultimo_error = f"{type(e).__name__}: {e}"
-            log.warning("No se pudo renovar la sesion (intento %d): %s", fallos, e)
-        espera = intervalo if fallos == 0 else min(1800, 60 * fallos)
+            log.warning("No se pudo renovar la sesion: %s", e)
+        espera = intervalo
+        try:
+            if not sesion.token_valido(margen_ms=sesion.margen_ms):
+                restante = sesion.cooldown_restante() if hasattr(sesion, "cooldown_restante") else 0
+                if restante > 0:
+                    espera = min(max(restante, 1), 300)
+        except Exception:
+            pass
         stop_event.wait(espera)
 
 
@@ -186,8 +247,23 @@ def obtener_sesion():
     return _sesion
 
 
+def _clave_api():
+    clave = (os.environ.get("OPENBUMERAN_API_KEY") or "").strip()
+    if clave:
+        return clave
+    if os.environ.get("OPENBUMERAN_ALLOW_NO_AUTH") == "1":
+        return ""
+    raise RuntimeError(
+        "Falta OPENBUMERAN_API_KEY. Configura el secreto o, solo para desarrollo local, "
+        "setea OPENBUMERAN_ALLOW_NO_AUTH=1."
+    )
+
+
 @asynccontextmanager
 async def lifespan(app):
+    clave = _clave_api()
+    if not clave:
+        log.warning("OPENBUMERAN_ALLOW_NO_AUTH=1: la API queda sin autenticacion.")
     sesion = obtener_sesion()
     stop = threading.Event()
     hilo = None
@@ -196,9 +272,6 @@ async def lifespan(app):
         hilo.start()
     else:
         log.info("Worker de renovacion desactivado (OPENBUMERAN_WORKER=0).")
-    if not os.environ.get("OPENBUMERAN_API_KEY"):
-        log.warning("OPENBUMERAN_API_KEY no esta configurada: la API queda sin autenticacion.")
-    app.state.stop_worker = stop
     yield
     stop.set()
     if hilo is not None:
@@ -214,24 +287,38 @@ app = FastAPI(
 
 
 def verificar_api_key(x_api_key: str = Header(default=None, alias="X-API-Key")):
-    clave = os.environ.get("OPENBUMERAN_API_KEY")
-    if clave and x_api_key != clave:
+    try:
+        clave = _clave_api()
+    except RuntimeError as e:
+        log.error("%s", e)
+        raise HTTPException(status_code=503, detail="Servicio sin API key configurada.")
+    if clave and not secrets.compare_digest(x_api_key or "", clave):
         raise HTTPException(status_code=401, detail="API key faltante o invalida (header X-API-Key).")
+
+
+def _error_interno(status, mensaje, exc):
+    ref = uuid.uuid4().hex[:8]
+    log.error("%s [%s]: %s", mensaje, ref, exc)
+    return HTTPException(status_code=status, detail=f"{mensaje} (ref: {ref})")
 
 
 def _llamar(fn):
     try:
         return obtener_sesion().ejecutar(fn)
     except TokenError as e:
-        raise HTTPException(status_code=503, detail=str(e))
+        raise _error_interno(503, "Sesion de Bumeran no disponible", e)
     except (BumeranError, LoginError) as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        raise _error_interno(502, "Bumeran devolvio un error", e)
 
 
 @app.get("/health")
 def health():
-    sesion = obtener_sesion()
-    return {"ok": True, **sesion.estado_publico()}
+    return {"ok": True}
+
+
+@app.get("/status", dependencies=[Depends(verificar_api_key)])
+def status():
+    return obtener_sesion().estado_publico()
 
 
 @app.post("/sesion/renovar", dependencies=[Depends(verificar_api_key)])
@@ -240,7 +327,7 @@ def renovar_sesion():
     try:
         sesion.renovar(forzar=True)
     except (BumeranError, LoginError) as e:
-        raise HTTPException(status_code=503, detail=str(e))
+        raise _error_interno(503, "No se pudo renovar la sesion de Bumeran", e)
     return sesion.estado_publico()
 
 
@@ -258,13 +345,16 @@ def totales(aviso_id: int):
 def postulantes(
     aviso_id: int,
     full: bool = False,
-    page_size: int = 50,
-    sort: str = "RELEVANTES",
-    tipo: str = "POSTULACION",
+    page: int = Query(0, ge=0),
+    page_size: int = Query(25, ge=1, le=50),
+    sort: Literal["RELEVANTES", "RECIENTES", "CV_MATCH_V2"] = "RELEVANTES",
+    tipo: Literal["POSTULACION", "RECOMENDACION", "TODOS"] = "POSTULACION",
     tipo_aviso: str | None = None,
 ):
     if full:
-        return _llamar(lambda c: c.postulantes_completos(aviso_id, page_size, sort, tipo, tipo_aviso))
+        if page_size > 25:
+            raise HTTPException(status_code=422, detail="page_size maximo 25 cuando full=true.")
+        return _llamar(lambda c: c.postulantes_completos_pagina(aviso_id, page, page_size, sort, tipo, tipo_aviso))
     return _llamar(lambda c: c.postulantes(aviso_id, page_size, sort, tipo))
 
 
