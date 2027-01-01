@@ -106,8 +106,14 @@ requieren el header `X-API-Key`.
 - **ToS de Bumeran**: el uso automatizado de una API no oficial puede derivar en
   suspensión de la cuenta empresa. Conviene que el Hipódromo lo valide con su
   ejecutivo de cuenta y tenga un plan B (worker on-prem o integración oficial).
-- **2FA**: la cuenta usada hoy no tiene 2FA; si Bumeran lo activa, el login
-  automático falla y hay que resolver el código a mano o integrar lectura de mail.
+- **2FA**: el login automático asume que la cuenta de Bumeran **no tiene 2FA**
+  (es el caso de la cuenta usada en las pruebas). Si Bumeran pide un código de
+  6 dígitos, el worker no puede resolverlo: el login falla, `/health` devuelve
+  `conectado: false` y el error queda en `ultimo_error` y en los logs. No hay
+  UI para ingresar el código; como workaround se puede obtener el token a mano
+  (login en navegador + `sync-cookie`) y cargarlo en el estado o en
+  `BUMERAN_TOKEN_AUTH` (dura 3 h). Soportarlo desatendido requeriría integrar
+  la lectura del código desde la casilla de mail (no implementado).
 - **Frecuencia**: cada login crea una sesión nueva; con la renovación a 3 h son
   ~8 logins/día si el token se renueva siempre. Se puede bajar el volumen
   renovando solo cuando hace falta (por ejemplo al inicio de cada sync).

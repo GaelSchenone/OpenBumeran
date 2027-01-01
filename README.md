@@ -110,6 +110,22 @@ Ejemplo de salida con `--full`:
 ]
 ```
 
+## 2FA
+
+El login automático (`bumeran.py login` y el worker del servidor) **solo funciona
+si la cuenta de Bumeran no tiene 2FA activado** (la cuenta usada en las pruebas
+no lo tiene). Si Bumeran pide un código de 6 dígitos:
+
+- el login automático no puede completar el código: falla por timeout; en el
+  servidor `/health` muestra `conectado: false` y el detalle en `ultimo_error`
+  (también queda en los logs);
+- no hay UI para ingresar el código;
+- como workaround temporal, se puede iniciar sesión a mano en el navegador y
+  correr `bumeran.py sync-cookie` en local para actualizar `.env`, o cargar el
+  token manualmente en `BUMERAN_TOKEN_AUTH` (dura 3 h);
+- soportarlo 100% desatendido requeriría leer el código desde el mail
+  (API de correo/IMAP), algo que no está implementado.
+
 ## Servicio HTTP + worker de renovación
 
 `server.py` empaqueta la API (FastAPI) y el worker que mantiene la sesión
