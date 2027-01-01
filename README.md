@@ -1,0 +1,97 @@
+# OpenBumeran
+
+Cliente en Python para obtener desde el portal de empresas de Bumeran tus avisos
+publicados y la lista completa de postulantes de cada aviso, con su detalle y CV.
+
+Proyecto personal no oficial, sin relación con Bumeran. Pensado para usarse con
+tu propia cuenta de empresa y tus propios avisos.
+
+## Requisitos
+
+- Python 3.10+
+- [`uv`](https://docs.astral.sh/uv/)
+- Una sesión iniciada en el portal de empresas: <https://www.bumeran.com.ar/empresas/ingreso>
+
+## Configuración
+
+La autenticación usa la cookie `token_auth_v3` de tu sesión del portal. Copiala
+desde DevTools (Application → Cookies → `www.bumeran.com.ar`) a un archivo
+`.env` en la raíz del repo (no se versiona):
+
+```
+BUMERAN_TOKEN_AUTH=<valor de token_auth_v3>
+```
+
+Opcionalmente podés agregar `BUMERAN_SESSION_JWT` (valor de `sessionJwt` en
+`localStorage`). Para otros países, `BUMERAN_BASE_URL` y `BUMERAN_SITE_ID`
+(por defecto `https://www.bumeran.com.ar` y `BMAR`).
+
+La cookie vence aproximadamente a las 3 horas. Si tenés la pestaña de Bumeran
+abierta en el navegador y la CLI [`browse`](https://github.com/steipete/browse)
+instalada, podés refrescar `.env` automáticamente:
+
+```bash
+uv run bumeran.py sync-cookie
+```
+
+## Uso
+
+```bash
+uv run bumeran.py avisos
+uv run bumeran.py postulantes 1118716404
+uv run bumeran.py postulantes 1118716404 --full -o postulantes.json
+uv run bumeran.py detalle <idPostulacion> --id-cv <idCv>
+uv run bumeran.py cv <idAviso> <idPostulacion> <idCv>
+```
+
+- `avisos`: lista los avisos de la empresa (id, título, estado, postulaciones, etc.).
+- `postulantes <idAviso>`: junta todas las páginas de postulaciones y devuelve
+  el JSON tal cual lo entrega el portal.
+- `--full`: además de la lista, agrega `detalle` de cada postulación y `cv`
+  completo de cada postulante. Si falla alguno, ese ítem trae `detalle_error`
+  o `cv_error` y sigue con el resto.
+- `-o archivo.json`: guarda la salida en un archivo en vez de imprimirla.
+- `--page-size`, `--sort` (`RELEVANTES`, `RECIENTES`, `CV_MATCH_V2`),
+  `--tipo` (`POSTULACION` por defecto) y `--tipo-aviso`.
+
+Ejemplo de salida con `--full`:
+
+```json
+[
+  {
+    "resumen": { "...": "documento de la lista de postulaciones" },
+    "detalle": { "...": "GET /empresa/postulacion/{id}" },
+    "cv": { "...": "GET .../cvPostulacion/{idCv}" }
+  }
+]
+```
+
+## Endpoints
+
+Base: `https://www.bumeran.com.ar/api-company` (el listado de avisos usa
+`/api-company-panel`). Headers: `x-site-id: BMAR`, `Referer` de una página del
+portal y cookie `token_auth_v3`. Las requests usan `curl_cffi` con huella de
+Chrome.
+
+| Uso | Método y path |
+|---|---|
+| Avisos de la empresa | `GET /api-company-panel/avisos?estado=todos&tipo=portal` |
+| Listar postulantes (paginado) | `POST /api-company/empresas/avisos/{idAviso}/postulaciones` body `{sort, pageSize, page, filtros: {tipoPostulante: "POSTULACION"}}` |
+| Totales | `GET /api-company/empresas/avisos/{idAviso}/postulantes/totales` |
+| Detalle de postulación | `GET /api-company/empresas/postulacion/{idPostulacion}?idCv={idCv}` |
+| CV completo | `GET /api-company/empresas/avisos/{idAviso}/postulaciones/{idPostulacion}/cvPostulacion/{idCv}` |
+| Detalle del aviso | `GET /api-company/empresas/avisos/{idAviso}` |
+
+La respuesta de `postulaciones` tiene la forma
+`{documentos: [...], total, paginacion: {pagina, itemsPorPagina, itemsTotales, orden}, filtrosAplicados: {...}}`.
+`Cliente.postulantes()` recorre las páginas hasta juntar `total` documentos.
+
+Los endpoints no son públicos ni están documentados por Bumeran y pueden cambiar
+sin aviso. Proyecto no oficial; usalo bajo tu responsabilidad y respetando los
+términos del servicio de Bumeran.
+
+## Tests
+
+```bash
+uv run python -m unittest
+```

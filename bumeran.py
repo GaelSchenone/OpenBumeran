@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""Cliente de la API del portal de empresas de Bumeran.
+
+Saca la lista completa de postulantes de un aviso y, opcionalmente, el detalle
+de cada postulacion y el CV completo.
+
+Autenticacion: cookie `token_auth_v3` de una sesion iniciada en
+https://www.bumeran.com.ar/empresas/ingreso (expira ~3 h; se puede refrescar
+con `bumeran.py sync-cookie` desde el navegador logueado).
+"""
+
+import argparse
+import json
+import os
+import sys
+import urllib.parse
+from pathlib import Path
+
+from curl_cffi import requests
+
+AQUI = Path(__file__).resolve().parent
+
+
+def _cargar_env():
+    env_file = AQUI / ".env"
+    if not env_file.exists():
+        return
+    for linea in env_file.read_text().splitlines():
+        linea = linea.strip()
+        if not linea or linea.startswith("#") or "=" not in linea:
+            continue
+        clave, valor = linea.split("=", 1)
+        os.environ.setdefault(clave.strip(), valor.strip().strip('"').strip("'"))
+
+
+class BumeranError(Exception):
+    pass
+
+
+class Cliente:
+    def __init__(self, token_auth=None, base_url=None, site_id=None):
+        _cargar_env()
+        token = token_auth or os.environ.get("BUMERAN_TOKEN_AUTH")
+        if not token:
+            raise BumeranError(
+                "Falta BUMERAN_TOKEN_AUTH en el entorno o en .env "
+                "(cookie token_auth_v3 del portal de empresas)."
+            )
+        self.base_url = (base_url or os.environ.get("BUMERAN_BASE_URL") or "https://www.bumeran.com.ar").rstrip("/")
+        self.site_id = site_id or os.environ.get("BUMERAN_SITE_ID") or "BMAR"
+        self.http = requests.Session(impersonate="chrome")
+        self.http.cookies.set("token_auth_v3", token, domain=urllib.parse.urlparse(self.base_url).hostname, path="/")
+        self.headers = {
+            "accept": "application/json, text/plain, */*",
+            "x-site-id": self.site_id,
+            "referer": self.base_url + "/empresas/avisos/listado",
+        }
+        jwt = os.environ.get("BUMERAN_SESSION_JWT")
+        if jwt:
+            self.headers["x-session-jwt"] = jwt
+
+    def _req(self, metodo, path, **kwargs):
+        headers = {**self.headers, **kwargs.pop("headers", {})}
+        url = self.base_url + path
+        r = self.http.request(metodo, url, headers=headers, timeout=60, **kwargs)
+        if r.status_code >= 400:
+            raise BumeranError(f"{metodo} {path} -> HTTP {r.status_code}: {r.text[:300]}")
+        if not r.content:
+            return None
+        return r.json()
+
+    # --- endpoints -----------------------------------------------------------------
+
+    def avisos(self):
+        """GET /api-company-panel/avisos: avisos de la empresa."""
+        return self._req("GET", "/api-company-panel/avisos?estado=todos&tipo=portal")
+
+    def aviso(self, aviso_id):
+        return self._req("GET", f"/api-company/empresas/avisos/{aviso_id}")
+
+    def totales(self, aviso_id):
+        return self._req("GET", f"/api-company/empresas/avisos/{aviso_id}/postulantes/totales")
+
+    def _pagina_postulaciones(self, aviso_id, page, page_size, sort, tipo):
+        body = {
+            "sort": sort,
+            "pageSize": page_size,
+            "page": page,
+            "filtros": {"tipoPostulante": tipo},
+        }
+        return self._req(
+            "POST",
+            f"/api-company/empresas/avisos/{aviso_id}/postulaciones",
+            json=body,
+            headers={"content-type": "application/json"},
+        )
+
+    def postulantes(self, aviso_id, page_size=50, sort="RELEVANTES", tipo="POSTULACION"):
+        """Lista completa de postulantes, paginando hasta agotar el total."""
+        documentos = []
+        page = 0
+        while True:
+            data = self._pagina_postulaciones(aviso_id, page, page_size, sort, tipo)
+            lote = data.get("documentos") or []
+            documentos.extend(lote)
+            total = data.get("total")
+            if total is None:
+                total = (data.get("paginacion") or {}).get("itemsTotales", 0)
+            if not lote or len(documentos) >= total:
+                break
+            page += 1
+            if page > 10_000:
+                raise BumeranError("Demasiadas paginas; corto para evitar un loop.")
+        return documentos
+
+    def postulacion(self, id_postulacion, id_cv=None, tipo_aviso=None):
+        params = {}
+        if id_cv:
+            params["idCv"] = id_cv
+        if tipo_aviso:
+            params["tipoAviso"] = tipo_aviso
+        query = ("?" + urllib.parse.urlencode(params)) if params else ""
+        return self._req("GET", f"/api-company/empresas/postulacion/{id_postulacion}{query}")
+
+    def cv(self, aviso_id, id_postulacion, id_cv, screening=False, tipo_aviso=None):
+        params = {}
+        if screening:
+            params["screening"] = "true"
+        if tipo_aviso:
+            params["tipoAviso"] = tipo_aviso
+        query = ("?" + urllib.parse.urlencode(params)) if params else ""
+        path = f"/api-company/empresas/avisos/{aviso_id}/postulaciones/{id_postulacion}/cvPostulacion/{id_cv}{query}"
+        return self._req("GET", path)
+
+    def postulantes_completos(self, aviso_id, page_size=50, sort="RELEVANTES", tipo="POSTULACION", tipo_aviso=None):
+        """Postulantes + detalle de cada postulacion + CV completo."""
+        resultado = []
+        for doc in self.postulantes(aviso_id, page_size, sort, tipo):
+            post = doc.get("postulacion") or {}
+            curr = doc.get("curriculum") or {}
+            id_postulacion = post.get("id")
+            id_cv = curr.get("id")
+            item = {"resumen": doc}
+            if id_postulacion:
+                try:
+                    item["detalle"] = self.postulacion(id_postulacion, id_cv, tipo_aviso)
+                except BumeranError as e:
+                    item["detalle_error"] = str(e)
+            if id_postulacion and id_cv:
+                try:
+                    item["cv"] = self.cv(aviso_id, id_postulacion, id_cv, tipo_aviso=tipo_aviso)
+                except BumeranError as e:
+                    item["cv_error"] = str(e)
+            resultado.append(item)
+        return resultado
+
+
+def _sync_cookie():
+    """Trae las cookies frescas de la pestana de Bumeran abierta en el navegador (CLI `browse`) y actualiza .env."""
+    import subprocess
+
+    tabs = json.loads(subprocess.run(["browse", "tabs"], capture_output=True, text=True, check=True).stdout)["tabs"]
+    candidatos = [t for t in tabs if "bumeran.com" in t.get("url", "") and "/empresas" in t.get("url", "")]
+    if not candidatos:
+        raise BumeranError("No hay una pestana de bumeran.com/empresas abierta en el navegador.")
+    tab = candidatos[0]["tab"]
+    raw = subprocess.run(["browse", "eval", str(tab), "document.cookie"], capture_output=True, text=True, check=True).stdout.strip().strip('"')
+    cookies = dict(parte.split("=", 1) for parte in raw.split("; ") if "=" in parte)
+    token = cookies.get("token_auth_v3")
+    if not token:
+        raise BumeranError("La pestana de Bumeran no tiene la cookie token_auth_v3 (sesion vencida o sin login).")
+    jwt = subprocess.run(
+        ["browse", "eval", str(tab), "localStorage.getItem('sessionJwt') || ''"],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip().strip('"')
+    lineas = [f"BUMERAN_TOKEN_AUTH={token}"]
+    if jwt:
+        lineas.append(f"BUMERAN_SESSION_JWT={jwt}")
+    env_file = AQUI / ".env"
+    env_file.write_text("\n".join(lineas) + "\n")
+    os.chmod(env_file, 0o600)
+    return env_file
+
+
+def _emitir(data, output=None):
+    texto = json.dumps(data, ensure_ascii=False, indent=2)
+    if output:
+        Path(output).write_text(texto + "\n")
+        print(f"Guardado en {output}", file=sys.stderr)
+    else:
+        print(texto)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="API de postulantes de Bumeran para empresas")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("avisos", help="Listar los avisos de la empresa")
+    sub.add_parser("sync-cookie", help="Refrescar la cookie desde el navegador logueado")
+
+    p = sub.add_parser("postulantes", help="Listar (y opcionalmente completar) los postulantes de un aviso")
+    p.add_argument("aviso_id")
+    p.add_argument("--full", action="store_true", help="Incluir detalle de postulacion y CV completo de cada postulante")
+    p.add_argument("--page-size", type=int, default=50)
+    p.add_argument("--sort", default="RELEVANTES")
+    p.add_argument("--tipo", default="POSTULACION")
+    p.add_argument("--tipo-aviso", default=None, help="Valor de tipoAviso que espera el backend (ej. Gratis)")
+    p.add_argument("-o", "--output")
+
+    p = sub.add_parser("detalle", help="Detalle de una postulacion")
+    p.add_argument("id_postulacion")
+    p.add_argument("--id-cv", default=None)
+    p.add_argument("--tipo-aviso", default=None)
+    p.add_argument("-o", "--output")
+
+    p = sub.add_parser("cv", help="CV completo de una postulacion")
+    p.add_argument("aviso_id")
+    p.add_argument("id_postulacion")
+    p.add_argument("id_cv")
+    p.add_argument("--screening", action="store_true")
+    p.add_argument("--tipo-aviso", default=None)
+    p.add_argument("-o", "--output")
+
+    args = parser.parse_args(argv)
+
+    if args.cmd == "sync-cookie":
+        ruta = _sync_cookie()
+        print(f"Cookies actualizadas en {ruta}", file=sys.stderr)
+        return 0
+
+    cliente = Cliente()
+    if args.cmd == "avisos":
+        data = cliente.avisos()
+        resumen = [
+            {k: a.get(k) for k in ("id", "titulo", "estado", "tipo", "totalPostulaciones", "fechaPublicacion")}
+            for a in data.get("content", [])
+        ]
+        _emitir(resumen)
+    elif args.cmd == "postulantes":
+        if args.full:
+            data = cliente.postulantes_completos(args.aviso_id, args.page_size, args.sort, args.tipo, args.tipo_aviso)
+        else:
+            data = cliente.postulantes(args.aviso_id, args.page_size, args.sort, args.tipo)
+        _emitir(data, args.output)
+    elif args.cmd == "detalle":
+        _emitir(cliente.postulacion(args.id_postulacion, args.id_cv, args.tipo_aviso), args.output)
+    elif args.cmd == "cv":
+        _emitir(cliente.cv(args.aviso_id, args.id_postulacion, args.id_cv, args.screening, args.tipo_aviso), args.output)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BumeranError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
